@@ -103,7 +103,7 @@ def collect(repo: str, branch: str) -> dict:
     full = f"{ORG}/{repo}"
     report: dict = {
         "repo": repo, "unread": False, "pulls": [], "stale_issues": [],
-        "ci": None, "unpinned": [], "coverage": "",
+        "ci": None, "unpinned": [], "coverage": "", "automerge": "",
     }
 
     pulls = gh(
@@ -184,6 +184,7 @@ def collect(repo: str, branch: str) -> dict:
 
     report["unpinned"] = unpinned_actions(full)
     report["coverage"] = coverage_badge(full, repo)
+    report["automerge"] = automerge_runs(full)
 
     return report
 
@@ -312,6 +313,60 @@ def coverage_badge(full: str, repo: str) -> str | None:
     return f"ok {float(coverage):.1f}%" if coverage is not None else "empty"
 
 
+def automerge_runs(full: str) -> str | None:
+    """Whether the auto-merge workflow is still starting at all.
+
+    This report already says that green Dependabot pull requests are piling up.
+    It said that every week for three months and never said why: GitHub made
+    blocking `pull_request_target` the default for public repositories, the
+    workflow stopped starting in all eight repositories on the same day, and
+    every run since reports `startup_failure` -- a state in which no step of the
+    file runs, so nothing it would have logged exists.
+
+    A symptom reported without its cause is a report somebody has to
+    investigate. This is the cause, and it costs one request.
+
+    `startup_failure` is the shape worth naming on its own: an ordinary failure
+    means the policy ran and something inside it went wrong, which the pull
+    request's own checks already show. A run that never started shows nowhere
+    else.
+
+    Returns None when the runs could not be read -- unknown rather than fine,
+    as everywhere in this file -- "" when there is nothing to say, and otherwise
+    the sentence to report.
+    """
+    runs = _retry(
+        lambda: gh(
+            "run", "list", "--repo", full, "--workflow", "Dependabot auto-merge",
+            "--limit", "5", "--json", "conclusion,createdAt",
+        ),
+        list,
+    )
+    if runs is None:
+        return None
+    if not runs:
+        return ""
+
+    # The newest run, not any of them. A fix lands as a merge, so the moment it
+    # works the recent history still holds the broken runs that prompted it --
+    # the first live run of this said "3 of its last 5" about two repositories
+    # that had just been fixed an hour earlier. A check that cannot tell it has
+    # been fixed is a check that gets muted.
+    ordered = sorted(runs, key=lambda r: r.get("createdAt") or "", reverse=True)
+    if ordered[0].get("conclusion") != "startup_failure":
+        return ""
+
+    startup = [r for r in ordered if r.get("conclusion") == "startup_failure"]
+    since = min(r.get("createdAt", "") for r in startup)[:10]
+    return (
+        f"the auto-merge workflow is not starting: its latest run reports "
+        f"`startup_failure`, as have {len(startup)} of the last {len(runs)}, the "
+        f"earliest on {since}. No step of the file runs in that state, so nothing "
+        "it would have logged exists. Dependabot pull requests will keep "
+        "collecting until it can start."
+    )
+
+
 def render(reports: list[dict]) -> tuple[str, bool]:
     """The report, and whether anything in it needs a decision."""
     urgent: list[str] = []
@@ -370,6 +425,19 @@ def render(reports: list[dict]) -> tuple[str, bool]:
                 f"[{repo}]({ci['url']}) — {ci['workflowName']} is "
                 f"{ci['conclusion']} on the default branch."
             )
+            interesting = True
+
+        automerge = report.get("automerge")
+        if automerge is None:
+            drifting.append(
+                f"{repo} — could not read its auto-merge runs, so whether the workflow "
+                "still starts is unknown rather than fine."
+            )
+            interesting = True
+        elif automerge:
+            # Urgent rather than drifting: nothing merges itself until this is
+            # fixed, and every week it stays broken is another week of bumps.
+            urgent.append(f"{repo} — {automerge}")
             interesting = True
 
         coverage = report["coverage"]
